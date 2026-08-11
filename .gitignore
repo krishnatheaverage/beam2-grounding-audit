@@ -1,0 +1,25 @@
+# local run logs (ollama.log is ~250 MB)
+*.log
+__pycache__/
+.DS_Store
+
+# NExT-GQA annotation files are third-party; fetch them from the official
+# repository rather than redistributing them here. See data/SOURCE.md.
+data/*.csv
+data/*.json
+
+# build artifacts
+paper/*.aux
+paper/*.out
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.png
+paper/llncsdoc.pdf
+paper/ECCV_2026_Paper_Template.pdf
+
+# upstream ECCV template's git history, kept locally only
+paper/.git-upstream-template-backup/
+# redundant with the repository itself
+beam2-supplementary-code.zip
+beam2-accgqa-blind-floor-audit.pdf

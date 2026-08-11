@@ -1,0 +1,720 @@
+\documentclass[runningheads]{llncs}
+
+% ---------------------------------------------------------------
+% ECCV workshop camera-ready (BEAM 2, submission #29)
+
+\usepackage[year=2026]{eccv}
+
+% ---------------------------------------------------------------
+\usepackage{eccvabbrv}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{amsmath}
+% \usepackage[accsupp]{axessibility}  % disabled: breaks under tectonic
+
+\usepackage[breaklinks,colorlinks,allcolors=eccvblue]{hyperref}
+\hypersetup{
+  pdftitle={Grounded on Nothing: The Video-Blind Floor of Grounded VideoQA Metrics},
+  pdfauthor={Krishna Harish},
+  pdfkeywords={Grounded VideoQA, Evaluation, Benchmark auditing}}
+
+\input{macros}
+
+\begin{document}
+
+\title{Grounded on Nothing: The Video-Blind Floor of Grounded VideoQA Metrics}
+
+\titlerunning{Grounded on Nothing}
+
+\author{Krishna Harish}
+
+\authorrunning{K. Harish}
+
+\institute{Independent researcher\\
+\email{krishnaharish2009@gmail.com}}
+
+\maketitle
+
+\begin{abstract}
+Grounded video question answering is increasingly scored with \emph{composite}
+metrics that certify a prediction only when the answer is correct \emph{and} the
+predicted temporal span overlaps a human evidence annotation. Acc@GQA on
+NExT-GQA is the canonical instance: it requires intersection-over-prediction
+(IoP, the fraction of the predicted span lying inside the annotation) of at
+least $0.5$. Such metrics are the field's current answer to language-shortcut
+inflation in VideoQA accuracy. We audit whether the certification itself can be
+obtained without perception, using only the public annotation files and a
+text-only 7B language model that never sees a single frame. Three findings.
+(1)~\textbf{The video-blind floor is high.} A single fixed timestamp at
+\pointP\% of video duration, identical for every question, certifies
+\atkPointIoPf\% of test questions at IoP@0.5, more than the grounding scores
+reported for three of the four published systems we compare against; composed
+with blind question-only answers it yields up to \gqaTypeTest\% Acc@GQA, more
+than six times the benchmark's published degenerate baseline of 1.7\% and inside
+the published range of methods trained with grounding objectives.
+(2)~\textbf{IoP has a degenerate optimum.} The IoP@0.5-optimal blind window
+found by grid search has near-zero length, and the official evaluation code
+assigns IoP $=1$ to zero-length predictions that land inside the annotation.
+Neither shrinking the predicted spans nor raising the certification threshold
+disturbs this: at a threshold of $0.9$ the fixed point still certifies
+\thrPointIoPnine\% of questions, and shrinking an evidence-tracking predictor to
+5\% of the true width holds IoP@0.5 at \shrinkIoPsmall\% while IoU@0.5 collapses
+from \shrinkIoUfull\% to \shrinkIoUsmall\%.
+(3)~\textbf{Certification operates near the annotation-noise floor.} Boundary
+jitter of $\pm$1s, well within annotation ambiguity, flips the IoP@0.5
+certification of \jitFlip\% of test questions; separately, changing the
+multi-segment matching rule from max to mean moves IoP@0.5 on the multi-segment
+subset from \ruleMaxIoP\% to \ruleMeanIoP\%.
+We then measure two protocol repairs on the same adversaries: requiring
+IoU~$\geq0.3$ alongside IoP~$\geq0.5$ cuts the blind composite floor from
+\gqaTypeTest\% to \dualBestGqa\%, and restricting the benchmark to questions
+whose evidence covers at most \covtenCap\% of the video cuts blind grounding
+from \atkPointIoPf\% to \covtenPointIoPf\% while retaining only \covtenRet\% of the
+questions. All measurements and code accompany the paper.
+\keywords{Grounded VideoQA \and Evaluation \and Benchmark auditing}
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+A model that answers video questions correctly for the wrong reasons is a
+liability that plain accuracy cannot detect. A long line of audits has shown
+that VideoQA benchmarks are partially solvable without the video
+\cite{buch2022atp,park2025modality,cores2025tvbench,lee2026accuracy,korkut2026blind},
+and the community's response is \emph{evidence-aligned} evaluation: require the
+model to also localize the evidence for its answer against verifiable anchors.
+NExT-GQA \cite{xiao2024nextgqa} is the canonical instance for temporal
+grounding. Its composite metric, Acc@GQA, counts a question as solved only if
+the chosen answer is correct and the predicted temporal span reaches
+intersection-over-prediction (IoP) at least $0.5$ against a human-annotated
+evidence segment. Composite metrics of this family are spreading quickly
+\cite{chen2025cgbench,huang2026egvqa,dang2025mupa}.
+
+This paper asks a narrow question about the instrument rather than the models:
+\emph{how much of the composite certification can be obtained with no perception
+at all?} The question matters because the metric's promise is precisely that it
+cannot be satisfied by shortcuts. The benchmark's authors were careful here:
+they published a question-only BlindQA baseline for the answer half, probed
+models with PosQA/NegQA frame manipulations, and reported a degenerate composite
+baseline (fixed answer plus whole-video span) at 1.7\% Acc@GQA
+\cite{xiao2024nextgqa}. Prior audits of temporal grounding in isolation showed
+that annotation priors rival trained models under IoU-based metrics
+\cite{otani2020uncovering,yuan2021closer,lan2023closer}, and Meinardus \etal{}
+remark in passing that IoP ``encourages very short-moment predictions and is not
+concerned with a precise coverage of the entire relevant moment''
+\cite{meinardus2024chrono}. What is missing, and what we contribute, is the
+quantitative composition of these effects against the composite metric itself:
+the actual video-blind floor of Acc@GQA, the degeneracy that produces it, the
+annotation-noise band within which the certification operates, and the measured
+effect of two candidate repairs.
+
+Everything we report is computable from the public annotation files and a
+text-only language model; no video is ever decoded. Our contributions are:
+
+\begin{enumerate}
+\item \textbf{A video-blind floor for Acc@GQA} (Sec.~\ref{sec:floor}). A fixed
+point at \pointP\% of video duration, fitted on the validation split and applied
+unchanged to every test question, attains \atkPointIoPf\% IoP@0.5, above three
+of the four published systems we tabulate, while its mIoU is \atkPointMIoU\%.
+Composed with zero-shot question-only answers from Qwen2.5-7B it reaches
+\gqaPointTest\% Acc@GQA (per-question-type windows: \gqaTypeTest\%), versus
+1.7\% for the benchmark's published degenerate baseline and 10.2 to 17.5\% for
+the methods tabulated in \cite{xiao2024nextgqa}.
+\item \textbf{A characterization of IoP's degenerate optimum}
+(Sec.~\ref{sec:shrink}). The blind window that maximizes IoP@0.5 degenerates to
+near-zero length; the official evaluation implementation assigns IoP $=1$ to
+zero-length predictions inside the annotation; and the certification survives
+both of the natural tightenings, narrower predicted spans and a higher
+certification threshold.
+\item \textbf{Two separate sources of protocol instability}
+(Sec.~\ref{sec:noise}). $\pm$1s boundary jitter flips \jitFlip\% of per-question
+certifications, and, as an independent matter, the unstated multi-segment
+matching rule moves IoP@0.5 by tens of points on the \multiSegTest\% of test
+questions with multiple evidence segments.
+\item \textbf{Measured repairs} (Sec.~\ref{sec:harden}) and protocol
+recommendations (Sec.~\ref{sec:reco}) that make the above failure modes visible
+at leaderboard time. Adding a coverage-sensitive coordinate to the
+certification, or capping relative evidence length at benchmark-construction
+time, each cut the blind floor by roughly a factor of two to three, and we
+report what each costs.
+\end{enumerate}
+
+We emphasize the framing: we do not claim to discover that language priors
+inflate VideoQA, which is established
+\cite{xiao2024nextgqa,buch2022atp,park2025modality}, nor that grounding metrics
+are gameable in moment retrieval, which is established for IoU-based recall
+\cite{otani2020uncovering,lan2023closer}. Our claim is that the composite
+evidence-aligned certification, the specific instrument now used to defend
+against those failures, itself admits a high no-perception floor, that this
+floor has not previously been measured, and that its size can be traced to
+identifiable and fixable choices in the protocol.
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Grounded VideoQA benchmarks.} NExT-GQA \cite{xiao2024nextgqa} augments
+NExT-QA \cite{xiao2021nextqa} with 10.5K temporal evidence segments on its val
+and test splits and scores joint answer-plus-grounding via Acc@GQA. Successors
+extend the recipe: CG-Bench with clue intervals for long videos
+\cite{chen2025cgbench}, EG-VQA with a joint EG-F1 metric \cite{huang2026egvqa},
+and agentic systems such as MUPA \cite{dang2025mupa} now report Acc@GQA up to
+30.3\%. Our audit targets the metric family these works share.
+
+\textbf{Blind and shortcut audits.} Question-only and single-frame baselines
+have repeatedly exposed unimodal solvability in VideoQA
+\cite{buch2022atp,park2025modality,cores2025tvbench}, in image VLM benchmarks
+\cite{chen2024mmstar}, and recently with instance-level diagnostics
+\cite{korkut2026blind,lee2026accuracy,ok2025tempcore,feng2025vbenchcomp}.
+NExT-GQA's own BlindQA row shows fine-tuned language-only models retain about
+80\% of full-model accuracy \cite{xiao2024nextgqa}, a pattern that persists for
+Video-LLMs \cite{xiao2024videoqallm}. All of these audit the \emph{answer}
+side. None composes a blind answerer with a blind grounder and
+scores the composite certification, which is the quantity a grounded leaderboard
+actually ranks by.
+
+\textbf{Grounding-metric audits.} Otani \etal{} showed blind priors rival
+trained moment-retrieval models under IoU recall \cite{otani2020uncovering};
+Yuan, Lan \etal{} traced this to annotation distribution bias and proposed
+debiased splits and metrics \cite{yuan2021closer,lan2023closer}. These audits
+predate composite grounded-QA metrics and never touch IoP or Acc@GQA. Chrono
+\cite{meinardus2024chrono} states IoP's short-prediction bias qualitatively in
+an appendix, without measurement. Faithfulness protocols such as FPVG in image
+VQA \cite{reich2023fpvg} and the PosQA/NegQA probes of \cite{xiao2024nextgqa}
+test whether models \emph{use} evidence; we test whether the metric can
+\emph{certify} evidence use at all.
+
+\section{Setup and Definitions}
+\label{sec:setup}
+
+\subsection{Notation}
+\label{sec:defs}
+
+A question $q$ comes with a video of duration $D_q$ and a set of human evidence
+segments $G_q = \{g_1,\dots,g_{m_q}\}$, each an interval $g_i=[a_i,b_i]$ of
+video time. A method returns one predicted span $p=[u,v]$. For a single segment,
+\begin{equation}
+\mathrm{IoU}(p,g) = \frac{|p \cap g|}{|p \cup g|},
+\qquad
+\mathrm{IoP}(p,g) = \frac{|p \cap g|}{|p|} .
+\end{equation}
+IoU is symmetric and penalizes both over- and under-coverage of the annotation.
+IoP divides only by the \emph{prediction} length, so it asks whether the model
+pointed inside the evidence, not whether it covered the evidence. That leniency
+is deliberate: an annotation may span ten seconds while the decisive cue lasts
+one, and IoU would punish a model for correctly returning the cue.
+
+We use the following terms throughout, in the sense the NExT-GQA code uses them.
+
+\begin{itemize}
+\item \textbf{Located question.} A question that carries at least one evidence
+segment. Only located questions are scored; the train split has none.
+\item \textbf{Matching rule.} How $m_q>1$ segments are reduced to one score. The
+official rule is $\max$: $\mathrm{IoP}(p,G_q)=\max_i \mathrm{IoP}(p,g_i)$. We
+also evaluate $\mathrm{mean}$ and $\min$ (require-all) in
+Sec.~\ref{sec:matching}.
+\item \textbf{Certification (at threshold $\tau$).} The per-question Boolean
+$\mathrm{IoP}(p,G_q) \geq \tau$. IoP@$\tau$ is the fraction of located questions
+certified, and IoU@$\tau$ is defined the same way from IoU. Acc@GQA is the
+fraction of located questions that are both answered correctly and certified at
+$\tau=0.5$. mIoP and mIoU are the means of the per-question scores.
+\item \textbf{Video-blind.} A rule that never decodes a frame. It may use the
+question text, the video duration, and statistics fitted on the val split, and
+nothing else.
+\item \textbf{Blind floor.} The Acc@GQA obtained by composing a video-blind
+answerer with a video-blind grounder. We distinguish the benchmark's
+\emph{degenerate} floor (a constant answer plus the whole video, 1.7\%) from the
+\emph{fitted} floor measured here.
+\end{itemize}
+
+We run four experiments, named consistently below: the \emph{blind-attack}
+evaluation (Sec.~\ref{sec:floor}), the \emph{shrink sweep} and \emph{threshold
+sweep} (Sec.~\ref{sec:shrink}), and the \emph{jitter test} and
+\emph{matching-rule test} (Sec.~\ref{sec:noise}). The first three vary a
+predictor against fixed annotations; the last two vary the annotations or the
+scoring convention against a fixed predictor.
+
+\subsection{Data, metrics, and models}
+
+\textbf{Data.} NExT-GQA \cite{xiao2024nextgqa} provides 5-way multiple-choice
+questions with temporal evidence segments on val (\nVal{} located questions) and
+test (\nTest{}). The train split has no span annotations by design, so all
+fitting below uses the val split and all reported numbers are test-split unless
+stated. Median evidence length on test is \medAbsLenTest{}s
+(\medRelLenTest\% of video duration at the median; mean \meanRelLenTest\%), and
+\multiSegTest\% of test questions have more than one ground-truth segment. That
+mean relative length is the statistic behind most of what follows
+(Sec.~\ref{sec:coverage}).
+
+\textbf{Evaluation code.} We port the official evaluation
+(\texttt{eval\_ground.py} from the NExT-GQA repository) exactly, including its
+handling of degenerate predictions discussed in Sec.~\ref{sec:shrink}.
+\textbf{Validation:} scoring the whole-video span with our port reproduces the
+paper's published whole-video grounding row to the reported precision
+(mIoP \atkWholeMIoP\%, IoP@0.5 \atkWholeIoPf\%, matching 21.1 and 8.7 in
+Table~3 of \cite{xiao2024nextgqa}).
+
+\textbf{Blind answerer.} Qwen2.5-7B-Instruct \cite{qwen2025qwen25} via greedy
+decoding, prompted with the question and the five options only, and told
+explicitly that it cannot see the video. This is zero-shot: unlike the
+fine-tuned BlindQA models of \cite{xiao2024nextgqa}, it never sees NExT-GQA
+training data, so it measures priors carried by an off-the-shelf LLM rather
+than priors learned from the benchmark.
+
+\textbf{Blind grounders.} Five span rules that never read pixels. Each is
+defined by a relative position, so it transfers across videos of different
+lengths.
+\begin{enumerate}
+\item \emph{Whole video}: $p=[0,D_q]$.
+\item \emph{Fixed window}: $p$ centered at $c \cdot D_q$ with length $\ell \cdot
+D_q$, where $(c,\ell)$ is grid-searched on val to maximize IoP@0.5. The search
+returns $c=\winC\%$, $\ell=\winL\%$.
+\item \emph{Per-type window}: the same, fitted separately for each of the five
+NExT-QA question types (causal, temporal, descriptive and their subtypes).
+\item \emph{Fixed point}: a zero-length span at $p^\star \cdot D_q$, with
+$p^\star=\pointP\%$ fitted on val.
+\item \emph{1s window at $p^\star$}: a genuine one-second span at the same
+position. This row exists to show the effect does not depend on the
+zero-length code path.
+\end{enumerate}
+
+\section{Finding 1: The Video-Blind Floor}
+\label{sec:floor}
+
+\begin{table}[t]
+\centering
+\caption{Video-blind grounding on the NExT-GQA test set, scored with the
+official evaluation. Published rows are from Table~3 of \cite{xiao2024nextgqa};
+``post-hoc'' means grounding is read out of an already-trained QA model, and
+``NG+'' means the model was additionally trained with the benchmark's weak
+grounding objective. No blind rule ever decodes a frame. The fitted window is
+centered at $c$=\winC\% of duration with length $\ell$=\winL\%, and the fixed
+point sits at $p^\star$=\pointP\% of duration. The fixed point
+exceeds the IoP@0.5 of all tabulated systems except Temp[CLIP] NG+, while its
+IoU is exactly zero.}
+\label{tab:blindground}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llccccc}
+\toprule
+ & Grounder & mIoP & IoP@0.3 & IoP@0.5 & mIoU & IoU@0.5 \\
+\midrule
+\multirow{5}{*}{\shortstack[l]{Video-blind\\(ours)}}
+ & Whole video & \atkWholeMIoP & \atkWholeIoPt & \atkWholeIoPf & \atkWholeMIoU & \atkWholeIoUf \\
+ & Fixed window & \atkWinMIoP & \atkWinIoPt & \atkWinIoPf & \atkWinMIoU & \atkWinIoUf \\
+ & Per-type window & \atkTypeMIoP & \atkTypeIoPt & \atkTypeIoPf & \atkTypeMIoU & \atkTypeIoUf \\
+ & Fixed point & \atkPointMIoP & \atkPointIoPt & \atkPointIoPf & \atkPointMIoU & \atkPointIoUf \\
+ & 1s window at $p^\star$ & \atkEpsMIoP & \atkEpsIoPt & \atkEpsIoPf & \atkEpsMIoU & \atkEpsIoUf \\
+\midrule
+\multirow{4}{*}{\shortstack[l]{Published\\\cite{xiao2024nextgqa}}}
+ & VIOLETv2 (post-hoc) & 23.6 & -- & 23.3 & 3.1 & 1.3 \\
+ & Temp[CLIP] (NG+) & 25.7 & -- & 25.5 & 12.1 & 8.9 \\
+ & FrozenBiLM (NG+) & 24.2 & -- & 23.7 & 9.6 & 6.1 \\
+ & SeViLA \cite{yu2023sevila} & 29.5 & -- & 22.9 & 21.7 & 13.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:blindground} gives the grounding half. The IoP@0.5-optimal blind
+window fitted on val has relative length \winL\% of video duration, essentially
+a point, and the explicit fixed point at \pointP\% of duration certifies
+\atkPointIoPf\% of test questions at IoP@0.5. For comparison, the published
+IoP@0.5 of VIOLETv2, FrozenBiLM NG+, and SeViLA are 23.3, 23.7, and 22.9. A
+constant timestamp with no access to the question, the options, or the video
+therefore clears the grounding bar on more questions than systems that process
+the full video. The same point scores \atkPointMIoU\% mIoU: the IoP and IoU
+columns dissociate completely, and only the IoP column feeds Acc@GQA. How much of that
+dissociation a published system shares turns out to depend on how it was
+trained. The grounding-trained rows do not share it (SeViLA reaches 21.7 mIoU,
+Temp[CLIP] NG+ 12.1, FrozenBiLM NG+ 9.6, against at most \atkTypeMIoU{} for any
+blind rule). The post-hoc row does: VIOLETv2 post-hoc reports mIoP 23.6 and mIoU
+3.1, which is the fitted blind window's profile (\atkWinMIoP{} and
+\atkWinMIoU{}) to within a point on both columns. This split is the opening we
+exploit in Sec.~\ref{sec:harden}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.62\linewidth]{fig_floor.pdf}
+\caption{Acc@GQA on the NExT-GQA test set: published systems (circles, from
+\cite{xiao2024nextgqa}) versus our video-blind pipelines (squares). The blind
+floor sits inside the published range. Human Acc@GQA is 82.1\%
+\cite{xiao2024nextgqa}; MUPA \cite{dang2025mupa} reports 30.3\%. Both are off
+the axis, which is truncated at 24\% for legibility.}
+\label{fig:floor}
+\end{figure}
+
+Composing with the blind answerer (test accuracy \blindAccTest\% over
+\blindNTest{} questions, against 20\% chance) yields the composite floor in
+Fig.~\ref{fig:floor}: \gqaWholeTest\% with the whole-video span,
+\gqaWinTest\% with the fixed window, \gqaPointTest\% with the fixed point, and
+\gqaTypeTest\% with per-type windows. The benchmark's published degenerate
+baseline, which fixes the answer id and returns the whole video, scores 1.7\%
+\cite{xiao2024nextgqa}; the fitted blind floor is more than six times higher,
+above IGV (10.2) and within 1.3 points of VIOLETv2 (12.8), both systems that
+process the full video. The gap between 1.7\% and \gqaTypeTest\% is exactly the
+gap between testing the metric against a strawman and testing it against a
+fitted adversary with no perception.
+
+Two readings follow. Methods clearly above the floor (SeViLA at 16.6,
+FrozenBiLM NG+ at 17.5, MUPA at 30.3) demonstrably extract signal from video.
+But one published system (IGV at 10.2) scores below the blind floor and another
+(VIOLETv2 at 12.8) sits within 1.3 points of it, so leaderboard positions in
+that range are not evidence of grounding, and the certified-grounding reading of
+Acc@GQA (``the model answered correctly \emph{and} looked at the right place'')
+is unsound for any score the floor can reach.
+
+\section{Finding 2: IoP's Degenerate Optimum}
+\label{sec:shrink}
+
+\subsection{Why a single point wins}
+
+IoP normalizes the intersection by the prediction length, so any prediction
+fully inside a ground-truth segment scores IoP $=1$ regardless of coverage. The
+official evaluation makes the limit explicit: a zero-length prediction is
+assigned IoP $=1$ whenever it lies inside a ground-truth segment (and IoU $=0$).
+Nothing in the protocol penalizes degeneracy, so the blind-optimal strategy is
+to shrink to the highest-density point of the evidence-position distribution,
+which on NExT-GQA is mid-video. The 1-second window row in
+Table~\ref{tab:blindground} shows the effect is not an artifact of the
+zero-length code path: \atkEpsIoPf\% IoP@0.5 with a genuine 1s span scored by
+the standard formula.
+
+Two tightenings suggest themselves to a benchmark designer who wants to close
+this off without changing the metric: penalize short predictions, or raise the
+certification threshold. Sec.~\ref{sec:shrinksweep} and
+Sec.~\ref{sec:thrsweep} show that neither works, for different reasons. The two
+experiments are easy to confuse because both produce a family of curves, so we
+state the difference once: the shrink sweep varies the \emph{predictor} (span
+width scale $s$) at a fixed threshold of $0.5$, while the threshold sweep holds
+the predictor fixed and varies the \emph{threshold} $\tau$.
+
+\subsection{The shrink sweep: narrower predictions are not penalized}
+\label{sec:shrinksweep}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.94\linewidth]{fig_shrink.pdf}
+\caption{\textbf{Shrink sweep} on the test set: the $x$-axis is the span width
+scale factor $s$ and the certification threshold is fixed at $0.5$. A synthetic
+predictor is centered on the true evidence (left: exactly; middle, right: with
+Gaussian center noise of 5\% and 10\% of video duration) with width $s$ times
+the true width; $s=1$ reproduces the annotation's width and $s<1$ shrinks it.
+IoP@0.5 (solid) is flat or improves as spans shrink below the true extent, while
+IoU@0.5 (dashed) collapses; at $s=0.05$ an oracle-centered predictor keeps
+IoP@0.5 $=$ \oracleIoPsmall\% while IoU@0.5 falls to \oracleIoUsmall\%. Compare
+Fig.~\ref{fig:threshold}, which sweeps the threshold instead.}
+\label{fig:shrink}
+\end{figure}
+
+Fig.~\ref{fig:shrink} quantifies shrink-invariance for predictors that do track
+the evidence. Take a predictor centered on the true segment with width scaled by
+$s$. At $s=0.05$, a 95\% reduction in reported evidence, IoP@0.5 remains
+\oracleIoPsmall\% for the oracle-centered case while IoU@0.5 drops to
+\oracleIoUsmall\%. With realistic center noise (5\% of duration) the same
+shrinkage leaves IoP@0.5 at \shrinkIoPsmall\% versus \shrinkIoPfull\% at the
+true width, while IoU@0.5 falls from \shrinkIoUfull\% to \shrinkIoUsmall\%. A
+model, or a training objective, that shortens its predicted spans therefore
+inflates its certified-grounding rate without localizing anything more
+precisely. This closes the loop on the qualitative warning in
+\cite{meinardus2024chrono}: the bias is not just toward short predictions, it
+is toward predictions whose certified rate is unfalsifiable by the metric that
+certifies them. IoU has the opposite blind spot, being shrink-sensitive but
+tolerant of over-long spans (the whole-video row of Table~\ref{tab:blindground}
+scores mIoU \atkWholeMIoU\%, comparable to the published systems' mIoP), so
+reporting either metric alone leaves one degenerate direction open.
+
+\subsection{The threshold sweep: a stricter gate does not help either}
+\label{sec:thrsweep}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.94\linewidth]{fig_threshold.pdf}
+\caption{\textbf{Threshold sweep} on the test set: the predicted spans are held
+fixed and the $x$-axis is the certification threshold $\tau$, with the vertical
+line marking the $\tau=0.5$ used by Acc@GQA. This is the complement of
+Fig.~\ref{fig:shrink}, which instead sweeps the predictor at a fixed threshold.
+For the fixed point, IoP@$\tau$ is exactly flat, because every IoP value it
+produces is $0$ or $1$; for the fixed window it decays only from
+\thrWinIoPfive\% to \thrWinIoPnine\% across the entire range. IoU is at or near
+zero for both. For the whole-video span the two curves coincide exactly: the
+annotation is contained in the prediction, so $p \cap g = g$ and $p \cup g = p$,
+and both metrics equal $|g|/|p|$.}
+\label{fig:threshold}
+\end{figure}
+
+Raising the bar is the other obvious repair, and Fig.~\ref{fig:threshold} shows
+why it fails. Under IoP, a zero-length prediction scores exactly $1$ or exactly
+$0$, so the fixed point's certification rate is \emph{invariant} to $\tau$: it
+certifies \thrPointIoPnine\% of test questions at $\tau=0.9$, the same
+\atkPointIoPf\% it certifies at $\tau=0.5$. The fitted window is nearly as
+insensitive, falling only from \thrWinIoPfive\% to \thrWinIoPnine\% as $\tau$
+goes from $0.5$ to $0.9$. The whole-video span behaves quite differently
+(\thrWholeIoPfive\% down to \thrWholeIoPnine\%) precisely because it is the one
+blind rule whose predictions are not short. A threshold on IoP therefore
+separates long predictions from short ones, not grounded predictions from
+groundless ones, and the degenerate strategy is exactly the one it cannot
+touch. A flat IoP curve is a direct read-out of degeneracy, which is why
+Sec.~\ref{sec:reco} asks benchmarks to publish this plot.
+
+\section{Finding 3: Two Separate Sources of Instability}
+\label{sec:noise}
+
+Sec.~\ref{sec:floor} and Sec.~\ref{sec:shrink} concern what a predictor can do
+to the metric. This section concerns two ways the metric moves on its own, with
+the predictor held fixed. They are independent problems with different fixes
+and we keep them apart: Sec.~\ref{sec:jitter} is about \emph{noise} in where an
+annotator drew a boundary, and Sec.~\ref{sec:matching} is about an
+\emph{unstated convention} for combining multiple segments. The first is
+irreducible and should be reported as an error bar; the second is a free
+parameter and should simply be fixed by definition.
+
+\subsection{Boundary noise: the certification is not stable to $\pm$1s}
+\label{sec:jitter}
+
+Evidence spans are human judgments with soft boundaries. In the \emph{jitter
+test} we perturb every ground-truth boundary independently by uniform
+$\pm$1s, repeated over 20 seeds, and re-score one fixed predictor (the fitted
+window of Table~\ref{tab:blindground}). Aggregate metrics barely move (IoP@0.5
+shifts by \jitIoPdelta{} points on average), but the per-question certification
+flips for \jitFlip\% $\pm$ \jitFlipSd{} of test questions. Published gaps between adjacently-ranked systems in
+\cite{xiao2024nextgqa} are frequently 1 to 3 points of Acc@GQA, the same order
+as the churn induced by annotation ambiguity alone. Aggregate scores partially
+cancel it, since questions flipping in and out of certification roughly balance,
+but any per-question use of the certification (error analysis, data filtering,
+reward signals for grounded RL) inherits the full \jitFlip\% instability.
+
+\subsection{Multi-segment matching: an unstated free parameter}
+\label{sec:matching}
+
+Separately from noise, the protocol contains a silent choice. When a question
+has multiple ground-truth segments (\multiSegTest\% of test questions), a single
+predicted span must be compared against a set, and the official implementation
+takes the maximum over segments. In the \emph{matching-rule test} we re-score
+the same fitted window on the multi-segment subset under three conventions: the
+official $\max$ gives \ruleMaxIoP\% IoP@0.5, $\mathrm{mean}$ gives
+\ruleMeanIoP\%, and $\min$ (require-all) gives \ruleMinIoP\%. Nothing in the
+metric's name signals which convention is in force, and successor benchmarks
+\cite{chen2025cgbench,huang2026egvqa} make different implicit choices, so
+numbers labeled ``IoP@0.5'' are not in general comparable across papers. The
+$\max$ rule is also the most permissive of the three, which inflates
+the multi-segment subset relative to the rest of the benchmark.
+
+\section{What Two Repairs Actually Buy}
+\label{sec:harden}
+
+The findings above are diagnoses. This section measures two candidate
+treatments against the same blind adversaries, so that the recommendations in
+Sec.~\ref{sec:reco} come with a price tag rather than an intuition.
+
+\subsection{Should IoP stay in the metric?}
+\label{sec:dual}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Dual certification} on the NExT-GQA test set: certify only if
+IoP $\geq 0.5$ \emph{and} IoU $\geq \tau$. The left block is grounding
+(fraction of located questions certified), the right block is the composite
+Acc@GQA against the same blind answerer. The $\tau$ = none columns are the
+current protocol. Any $\tau>0$ removes the fixed point entirely, because its IoU
+is identically zero; $\tau=0.3$ additionally removes the short blind windows and
+cuts the best blind composite floor from \gqaTypeTest\% to \dualBestGqa\%.
+Sec.~\ref{sec:dual} discusses what a large $\tau$ costs.}
+\label{tab:dual}
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lccc@{\hskip 12pt}ccc}
+\toprule
+& \multicolumn{3}{c}{Grounding certified (\%)} & \multicolumn{3}{c}{Acc@GQA (\%)} \\
+\cmidrule(r){2-4}\cmidrule(l){5-7}
+Blind grounder & $\tau$ = none & $\tau$ = 0.1 & $\tau$ = 0.3 & $\tau$ = none & $\tau$ = 0.1 & $\tau$ = 0.3 \\
+\midrule
+\dualTableBody
+\bottomrule
+\end{tabular}
+\end{table}
+
+A natural reaction to Sec.~\ref{sec:shrink} is to ask whether IoP belongs in
+the protocol at all. Our answer is that it should stay, but never alone. IoP exists for a good reason, given in Sec.~\ref{sec:defs}: a
+model that returns the decisive one-second cue inside a ten-second annotation is
+right, and IoU calls it wrong. Dropping IoP for IoU would reintroduce exactly
+the annotation-length bias that IoP was introduced to avoid, and would penalize
+precise models on a benchmark whose median annotation is \medAbsLenTest{}s long.
+
+The failure is not IoP but IoP \emph{as a sole gate}. Table~\ref{tab:dual}
+scores the blind grounders under a conjunction, certifying only when
+IoP $\geq 0.5$ and IoU $\geq \tau$. At $\tau=0.3$, a threshold low enough that a
+prediction covering a third of the annotation still passes, the fixed point
+falls from \atkPointIoPf\% to \dualPointIoUthree\%, the fitted window from
+\atkWinIoPf\% to \dualWinIoUthree\%, and the per-type window from
+\atkTypeIoPf\% to \dualTypeIoUthree\%. The composite blind floor falls from
+\gqaTypeTest\% to \dualBestGqa\%, and the only blind rule left standing is the
+whole-video span, which any cap on relative prediction length removes outright:
+a span covering the entire video is not a localization.
+
+The choice of $\tau$ is a real trade-off rather than a free parameter, and
+Table~\ref{tab:dual} shows both sides of it. The zero-length degeneracy dies at
+any $\tau>0$, since the fixed point's IoU is identically zero: it already scores
+\dualPointIoUone\% at $\tau=0.1$. What $\tau=0.3$ buys on top of that is the
+removal of \emph{short} blind windows, which survive a weak coverage condition
+(the 1s window at $p^\star$ still composes to \dualGqaEpsone\% Acc@GQA at
+$\tau=0.1$, against \dualGqaEpsthree\% at $\tau=0.3$). The cost is paid by
+exactly the models IoP was meant to protect: a prediction isolating a genuine
+one-second cue inside the median \medAbsLenTest{}s annotation scores IoU $=0.24$
+and is rejected at $\tau=0.3$. No threshold on this pair separates that model
+from a blind one-second guess at the modal evidence position, because the two
+produce the same $(\mathrm{IoP}, \mathrm{IoU})$ profile; what distinguishes them
+is whether the span moves with the question, which no aggregate overlap metric
+can see. We therefore read the conjunction as a fix for the degenerate direction
+and not as a replacement for Recommendation~1: a benchmark still needs the
+fitted blind-floor row to say how much of a leaderboard score a well-placed
+constant accounts for.
+
+The conjunction is not a blanket tax on systems that use video, but neither is
+it free, and
+the two cases separate cleanly in Table~\ref{tab:blindground}. The systems
+trained or tuned for grounding carry real coverage signal (SeViLA 21.7 mIoU,
+Temp[CLIP] NG+ 12.1, FrozenBiLM NG+ 9.6), several times the best blind rule's
+\atkTypeMIoU{}, so a coverage coordinate separates them from the floor
+immediately. The post-hoc readout is a different case: VIOLETv2 post-hoc scores
+3.1 mIoU and 1.3 IoU@0.5, close enough to the fitted blind window
+(\atkWinMIoU{} and \atkWinIoUf{}) that we would expect it to lose most of its
+certifications under the conjunction too. We cannot confirm that without its
+per-question spans, which is the concrete reason Sec.~\ref{sec:reco} asks for
+prediction files. We read the asymmetry as intended behavior rather than
+collateral damage: a criterion that demotes a grounding score obtained by
+reading spans out of a model never trained to localize is doing its job.
+
+\subsection{Lowering the floor at benchmark-construction time}
+\label{sec:coverage}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Evidence-coverage stratification} on the NExT-GQA test set.
+Each row keeps only questions whose evidence covers at most the given fraction
+of the video; the blind point is \emph{refit} on the val split under the same
+cap, so each row is a fair attack on that hypothetical benchmark. Tighter caps
+lower the blind floor but discard questions. The trend is not monotone because
+the refit optimum moves once the mid-video mass is removed (the $p^\star$
+column), which is itself evidence that the 50\% optimum is an artifact of long
+annotations.}
+\label{tab:coverage}
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{lccccc}
+\toprule
+\shortstack[l]{Coverage\\cap} & \shortstack{Questions\\kept} & \shortstack{Retained\\(\%)} & \shortstack{Refit\\$p^\star$} & \shortstack{IoP@0.5\\(\%)} & \shortstack{Acc@GQA\\(\%)} \\
+\midrule
+\covTableBody
+\bottomrule
+\end{tabular}
+\end{table}
+
+The floor is high because NExT-GQA evidence is long relative to its videos: the
+mean annotation covers \meanRelLenTest\% of the duration, so a well-placed
+timestamp is inside the evidence roughly a quarter of the time. That is a
+property of the data, not of the metric, and it can be changed when a benchmark
+is built. Table~\ref{tab:coverage} measures the effect directly by capping
+relative evidence coverage and refitting the blind point under each cap.
+Capping coverage at \covtenCap\% of the video leaves \covtenN{} test questions
+(\covtenRet\% of the original) and drops the blind point from \atkPointIoPf\% to
+\covtenPointIoPf\% IoP@0.5 and the composite floor from \gqaPointTest\% to
+\covtenGqa\%. A \covfiveCap\% cap pushes blind grounding down to
+\covfivePointIoPf\% IoP@0.5, but keeps only \covfiveN{} of the \nTest{} test
+questions.
+
+We are not recommending that anyone delete most of an existing benchmark. The
+usable form of this result is at collection time, which is what
+Recommendation~4 asks for.
+
+\section{Recommendations}
+\label{sec:reco}
+
+\textbf{1. Publish the fitted blind-composite floor, not a degenerate one.}
+The 1.7\% Random row understates what a no-perception pipeline can score by a
+factor of six. A
+benchmark should ship the fitted floor (blind answerer plus annotation-prior
+grounder, fitted on the split that leaderboard authors can see) as a mandatory
+leaderboard row, and treat scores within it as uninformative about grounding.
+
+\textbf{2. Certify with a shrink-closed criterion, and publish both operating
+curves.} Keep IoP, and keep its threshold where it is, but require a
+coverage-sensitive coordinate alongside it: certify when IoP $\geq 0.5$ and
+IoU $\geq \tau$, and separately cap the relative length of an accepted
+prediction so that the whole-video span cannot certify. Sec.~\ref{sec:dual}
+argues for a small $\tau$ (any $\tau>0$ kills the zero-length degeneracy, while
+a large $\tau$ starts rejecting genuinely precise short predictions) and shows
+what the conjunction buys: the blind composite floor falls from
+\gqaTypeTest\% to \dualBestGqa\%. What it costs published systems we cannot
+measure without their prediction files, but the grounding-trained systems in
+Table~\ref{tab:blindground} report mIoU from 9.6 to 21.7, far above the level at
+which the blind rules die, so the cost to them should be small; post-hoc
+grounding readouts (VIOLETv2 at 3.1 mIoU) would likely lose more, which
+Sec.~\ref{sec:dual} argues is the intended behavior. Publish both operating curves next to the score: the threshold curve of
+Fig.~\ref{fig:threshold} answers ``does this survive a stricter gate'', and the
+shrink curve of Fig.~\ref{fig:shrink} answers ``does this survive reporting less
+evidence''. A degenerate predictor is flat in both, and neither plot needs the
+model re-run.
+
+\textbf{3. Report certification stability, and fix the matching rule by
+definition.} These are the two separate issues of Sec.~\ref{sec:noise}. For the
+first, a $\pm$1s jitter band should accompany any Acc@GQA number, and
+per-question certifications that flip inside the band should be flagged as
+unstable rather than consumed downstream. For the second, the multi-segment
+matching rule is not a source of noise but an unstated definition, and it should
+be written into the metric's specification (we suggest naming it explicitly,
+\eg{} IoP@0.5-max) so that numbers remain comparable across benchmarks.
+
+\textbf{4. Build for a lower floor, and report it stratified.} Sec.~\ref{sec:coverage} shows the blind floor is largely inherited from long evidence
+annotations. New benchmarks should solicit tight spans and balance the
+distribution of evidence position; existing ones should report the blind floor
+and the leaderboard separately for short- and long-evidence questions.
+
+\textbf{5. Release per-question predictions.} None of the systems tabulated in
+\cite{xiao2024nextgqa} release per-question spans, which is why our shrink sweep
+uses synthetic predictors rather than re-scoring published methods, and why
+Table~\ref{tab:dual} reports the dual criterion only for blind rules.
+Auditability of composite metrics requires prediction files, not aggregate
+tables.
+
+\section{Limitations}
+\label{sec:lim}
+
+We audit one benchmark family in depth. The arguments about IoP degeneracy and
+matching-rule ambiguity transfer to any composite metric built on the same
+primitives, but the measured floors are NExT-GQA-specific. Our blind floor is a
+lower bound: a stronger blind answerer, answer-conditioned span priors, or
+per-question duration models would raise it, and the answerer here is zero-shot,
+where \cite{xiao2024nextgqa} found fine-tuned blind models do better. We never
+re-run published video models, since their per-question predictions are not
+released, so every comparison is a blind pipeline against a published aggregate,
+scored by the code we validate against the paper's own baseline rows;
+Table~\ref{tab:dual} accordingly shows what the dual criterion costs a blind
+adversary, not a published system. The coverage strata of
+Table~\ref{tab:coverage} are subsets of an existing test set, not re-collected
+data, so they estimate a construction choice without controlling for what else
+changes when annotators are asked for tighter spans.
+
+\section{Conclusion}
+
+Evidence-aligned composite metrics exist to make ``right answer, right
+evidence'' a checkable claim. On NExT-GQA the check can be passed at a
+nontrivial rate by a text-only model paired with a constant timestamp, and
+neither obvious tightening, penalizing short spans or raising the threshold,
+closes the gap. The fix is not to abandon composite metrics, or even IoP, but to
+harden them: fitted blind floors as baselines, a coverage-sensitive second
+coordinate, stability bands, a matching rule fixed by definition, and released
+predictions. Instruments that certify grounding should themselves be certified
+against groundless adversaries.
+
+\medskip
+\noindent\textbf{Reproducibility.} All analyses run from the public NExT-GQA
+annotation files in under a minute on a laptop CPU, plus one pass of a 7B LLM
+over the question text. Every number here, including every table cell, is
+generated from one results file by a script rather than typed by hand. Code,
+per-question blind predictions, and all measurement JSONs accompany the paper.
+
+{\small
+\bibliographystyle{splncs04}
+\bibliography{main}}
+
+\end{document}
