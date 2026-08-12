@@ -1,8 +1,10 @@
 # Grounded on Nothing: The Video-Blind Floor of Grounded VideoQA Metrics
 
-Annotation-only audit of the Acc@GQA composite metric on NExT-GQA
-(BEAM 2 workshop, ECCV 2026; accepted, oral). Camera-ready:
-`beam2-accgqa-blind-floor-audit-camera-ready.pdf`.
+Annotation-only audit of the Acc@GQA composite metric on NExT-GQA.
+
+**Paper:** accepted (oral) at BEAM 2, the 2nd Workshop on Benchmarking
+Evidence-Aligned Multimodal Reasoning, ECCV 2026. Camera-ready in this repo:
+[`beam2-accgqa-blind-floor-audit-camera-ready.pdf`](beam2-accgqa-blind-floor-audit-camera-ready.pdf).
 
 Nothing here decodes a video frame. All grounding numbers come from the public
 NExT-GQA annotation files; the answer half comes from a text-only LLM.
